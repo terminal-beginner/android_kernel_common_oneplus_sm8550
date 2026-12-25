@@ -3017,6 +3017,7 @@ static int __init cmdline_parse_prjname(char *p)
 	};
 	static const char *other_prjs[] = {
 		"22861",	/* oneplus 11 IN & GLO, value of oplusboot.prjname */
+		"23861",	/* OnePlus 12R (aston) */
 		NULL,
 	};
 	int i = 0;
