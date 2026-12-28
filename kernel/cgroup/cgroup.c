@@ -58,6 +58,10 @@
 #include <linux/sched/cputime.h>
 #include <linux/sched/deadline.h>
 #include <linux/psi.h>
+#ifdef CONFIG_DS_CGROUP_PIDS
+#include <linux/xarray.h>
+#include <linux/threads.h>
+#endif
 #include <net/sock.h>
 
 #define CREATE_TRACE_POINTS
@@ -91,6 +95,186 @@
  */
 DEFINE_MUTEX(cgroup_mutex);
 DEFINE_SPINLOCK(css_set_lock);
+
+#ifdef CONFIG_DS_CGROUP_PIDS
+#define DS_PIDS_MAX (PID_MAX_LIMIT + 1ULL)
+struct ds_pids_state {
+	s64 limit;
+	s64 count;
+	s64 peak;
+	s64 events;
+	struct kernfs_node *events_kn;
+};
+
+static DEFINE_XARRAY(ds_pids_states);
+
+static struct ds_pids_state *ds_pids_get(struct cgroup *cgrp)
+{
+	return xa_load(&ds_pids_states, (unsigned long)cgrp);
+}
+
+/* Called before publishing the new cgroup; no state on legacy/root groups. */
+static int ds_pids_alloc(struct cgroup *cgrp)
+{
+	struct ds_pids_state *p;
+	int ret;
+
+	if (!cgroup_on_dfl(cgrp))
+		return 0;
+	p = kzalloc(sizeof(*p), GFP_KERNEL);
+	if (!p)
+		return -ENOMEM;
+	p->limit = DS_PIDS_MAX;
+	ret = xa_insert(&ds_pids_states, (unsigned long)cgrp, p, GFP_KERNEL);
+	if (ret)
+		kfree(p);
+	return ret;
+}
+
+/* Final cgroup release, not rmdir entry: dying tasks still hold css refs. */
+static void ds_pids_free(struct cgroup *cgrp)
+{
+	struct ds_pids_state *p;
+
+	p = xa_erase(&ds_pids_states, (unsigned long)cgrp);
+	if (!p)
+		return;
+	if (p->events_kn)
+		kernfs_put(p->events_kn);
+	kfree(p);
+}
+
+static void ds_pids_charge(struct cgroup *cgrp, int delta)
+{
+	lockdep_assert_held(&css_set_lock);
+	for (; cgrp; cgrp = cgroup_parent(cgrp)) {
+		struct ds_pids_state *p = ds_pids_get(cgrp);
+
+		if (!p)
+			continue;
+		p->count += delta;
+		WARN_ON_ONCE(p->count < 0);
+		if (p->count > p->peak)
+			p->peak = p->count;
+	}
+}
+
+static int ds_pids_try_fork(struct cgroup *cgrp)
+{
+	struct cgroup *c;
+	int ret = 0;
+
+	spin_lock_irq(&css_set_lock);
+	for (c = cgrp; c; c = cgroup_parent(c)) {
+		struct ds_pids_state *p = ds_pids_get(c);
+
+		if (!p || p->count < p->limit)
+			continue;
+		p->events++;
+		/* kernfs_notify is atomic-context safe; node is ref-held. */
+		if (p->events_kn)
+			kernfs_notify(p->events_kn);
+		ret = -EAGAIN;
+		break;
+	}
+	if (!ret)
+		ds_pids_charge(cgrp, 1);
+	spin_unlock_irq(&css_set_lock);
+	return ret;
+}
+
+static void ds_pids_cancel(struct cgroup *cgrp)
+{
+	spin_lock_irq(&css_set_lock);
+	ds_pids_charge(cgrp, -1);
+	spin_unlock_irq(&css_set_lock);
+}
+
+/* File callbacks run with a live kernfs reference to the cgroup. */
+static int ds_pids_max_show(struct seq_file *seq, void *v)
+{
+	struct ds_pids_state *p = ds_pids_get(seq_css(seq)->cgroup);
+	s64 value;
+
+	if (!p)
+		return -ENODEV;
+	spin_lock_irq(&css_set_lock);
+	value = p->limit;
+	spin_unlock_irq(&css_set_lock);
+	if (value == DS_PIDS_MAX)
+		seq_puts(seq, "max\n");
+	else
+		seq_printf(seq, "%lld\n", value);
+	return 0;
+}
+
+static ssize_t ds_pids_max_write(struct kernfs_open_file *of, char *buf,
+				size_t nbytes, loff_t off)
+{
+	struct ds_pids_state *p = ds_pids_get(of_css(of)->cgroup);
+	s64 value;
+	int ret;
+
+	if (!p)
+		return -ENODEV;
+	buf = strstrip(buf);
+	if (!strcmp(buf, "max")) {
+		value = DS_PIDS_MAX;
+	} else {
+		ret = kstrtoll(buf, 0, &value);
+		if (ret)
+			return ret;
+		if (value < 0 || value >= DS_PIDS_MAX)
+			return -EINVAL;
+	}
+	spin_lock_irq(&css_set_lock);
+	p->limit = value;
+	spin_unlock_irq(&css_set_lock);
+	return nbytes;
+}
+
+static int ds_pids_current_show(struct seq_file *seq, void *v)
+{
+	struct ds_pids_state *p = ds_pids_get(seq_css(seq)->cgroup);
+	s64 value;
+
+	if (!p)
+		return -ENODEV;
+	spin_lock_irq(&css_set_lock);
+	value = p->count;
+	spin_unlock_irq(&css_set_lock);
+	seq_printf(seq, "%lld\n", value);
+	return 0;
+}
+
+static int ds_pids_peak_show(struct seq_file *seq, void *v)
+{
+	struct ds_pids_state *p = ds_pids_get(seq_css(seq)->cgroup);
+	s64 value;
+
+	if (!p)
+		return -ENODEV;
+	spin_lock_irq(&css_set_lock);
+	value = p->peak;
+	spin_unlock_irq(&css_set_lock);
+	seq_printf(seq, "%lld\n", value);
+	return 0;
+}
+
+static int ds_pids_events_show(struct seq_file *seq, void *v)
+{
+	struct ds_pids_state *p = ds_pids_get(seq_css(seq)->cgroup);
+	s64 value;
+
+	if (!p)
+		return -ENODEV;
+	spin_lock_irq(&css_set_lock);
+	value = p->events;
+	spin_unlock_irq(&css_set_lock);
+	seq_printf(seq, "max %lld\n", value);
+	return 0;
+}
+#endif
 
 #if (defined CONFIG_PROVE_RCU || defined CONFIG_LOCKDEP)
 EXPORT_SYMBOL_GPL(cgroup_mutex);
@@ -2604,6 +2788,13 @@ static int cgroup_migrate_execute(struct cgroup_mgctx *mgctx)
 
 			get_css_set(to_cset);
 			to_cset->nr_tasks++;
+#ifdef CONFIG_DS_CGROUP_PIDS
+			/* Native pids semantics: migration may exceed a limit. */
+			if (from_cset->dfl_cgrp != to_cset->dfl_cgrp) {
+				ds_pids_charge(from_cset->dfl_cgrp, -1);
+				ds_pids_charge(to_cset->dfl_cgrp, 1);
+			}
+#endif
 			css_set_move_task(task, from_cset, to_cset, true);
 			from_cset->nr_tasks--;
 			/*
@@ -3024,8 +3215,16 @@ static void cgroup_print_ss_mask(struct seq_file *seq, u16 ss_mask)
 		seq_puts(seq, ss->name);
 		printed = true;
 	} while_each_subsys_mask();
+#ifdef CONFIG_DS_CGROUP_PIDS
+	/* Compatibility interface: available on every v2 subtree. */
+	if (printed)
+		seq_putc(seq, ' ');
+	seq_puts(seq, "pids");
+	seq_putc(seq, '\n');
+#else
 	if (printed)
 		seq_putc(seq, '\n');
+#endif
 }
 
 /* show controllers which are enabled from the parent */
@@ -3440,8 +3639,17 @@ static ssize_t cgroup_subtree_control_write(struct kernfs_open_file *of,
 			}
 			break;
 		} while_each_subsys_mask();
-		if (ssid == CGROUP_SUBSYS_COUNT)
+		if (ssid == CGROUP_SUBSYS_COUNT) {
+#ifdef CONFIG_DS_CGROUP_PIDS
+			if (!strcmp(tok + 1, "pids")) {
+				if (*tok == '+')
+					continue;
+				if (*tok == '-')
+					return -EOPNOTSUPP;
+			}
+#endif
 			return -EINVAL;
+		}
 	}
 
 	cgrp = cgroup_kn_lock_live(of->kn, true);
@@ -4146,6 +4354,16 @@ static int cgroup_add_file(struct cgroup_subsys_state *css, struct cgroup *cgrp,
 		return ret;
 	}
 
+#ifdef CONFIG_DS_CGROUP_PIDS
+	if (!cft->ss && !strcmp(cft->name, "pids.events")) {
+		struct ds_pids_state *p = ds_pids_get(cgrp);
+
+		if (p) {
+			kernfs_get(kn);
+			p->events_kn = kn;
+		}
+	}
+#endif
 	if (cft->file_offset) {
 		struct cgroup_file *cfile = (void *)css + cft->file_offset;
 
@@ -5182,6 +5400,29 @@ static struct cftype cgroup_base_files[] = {
 		.flags = CFTYPE_NOT_ON_ROOT,
 		.write = cgroup_kill_write,
 	},
+#ifdef CONFIG_DS_CGROUP_PIDS
+	{
+		.name = "pids.max",
+		.flags = CFTYPE_NOT_ON_ROOT,
+		.seq_show = ds_pids_max_show,
+		.write = ds_pids_max_write,
+	},
+	{
+		.name = "pids.current",
+		.flags = CFTYPE_NOT_ON_ROOT,
+		.seq_show = ds_pids_current_show,
+	},
+	{
+		.name = "pids.peak",
+		.flags = CFTYPE_NOT_ON_ROOT,
+		.seq_show = ds_pids_peak_show,
+	},
+	{
+		.name = "pids.events",
+		.flags = CFTYPE_NOT_ON_ROOT,
+		.seq_show = ds_pids_events_show,
+	},
+#endif
 	{
 		.name = "cpu.stat",
 		.seq_show = cpu_stat_show,
@@ -5274,6 +5515,9 @@ static void css_free_rwork_fn(struct work_struct *work)
 			kernfs_put(cgrp->kn);
 			psi_cgroup_free(cgrp);
 			cgroup_rstat_exit(cgrp);
+#ifdef CONFIG_DS_CGROUP_PIDS
+			ds_pids_free(cgrp);
+#endif
 			kfree(cgrp);
 		} else {
 			/*
@@ -5532,6 +5776,11 @@ static struct cgroup *cgroup_create(struct cgroup *parent, const char *name,
 	if (ret)
 		goto out_kernfs_remove;
 
+#ifdef CONFIG_DS_CGROUP_PIDS
+	ret = ds_pids_alloc(cgrp);
+	if (ret)
+		goto out_psi_free;
+#endif
 	if (cgrp->root == &cgrp_dfl_root) {
 		ret = cgroup_bpf_inherit(cgrp);
 		if (ret)
@@ -5597,6 +5846,9 @@ static struct cgroup *cgroup_create(struct cgroup *parent, const char *name,
 	return cgrp;
 
 out_psi_free:
+#ifdef CONFIG_DS_CGROUP_PIDS
+	ds_pids_free(cgrp);
+#endif
 	psi_cgroup_free(cgrp);
 out_kernfs_remove:
 	kernfs_remove(cgrp->kn);
@@ -6410,6 +6662,14 @@ int cgroup_can_fork(struct task_struct *child, struct kernel_clone_args *kargs)
 		if (ret)
 			goto out_revert;
 	} while_each_subsys_mask();
+#ifdef CONFIG_DS_CGROUP_PIDS
+	/* Charge the actual prepared destination, also for CLONE_INTO_CGROUP. */
+	ret = ds_pids_try_fork(kargs->cset->dfl_cgrp);
+	if (ret) {
+		i = CGROUP_SUBSYS_COUNT;
+		goto out_revert;
+	}
+#endif
 
 	return 0;
 
@@ -6441,6 +6701,9 @@ void cgroup_cancel_fork(struct task_struct *child,
 	struct cgroup_subsys *ss;
 	int i;
 
+#ifdef CONFIG_DS_CGROUP_PIDS
+	ds_pids_cancel(kargs->cset->dfl_cgrp);
+#endif
 	for_each_subsys(ss, i)
 		if (ss->cancel_fork)
 			ss->cancel_fork(child, kargs->cset);
@@ -6481,6 +6744,9 @@ void cgroup_post_fork(struct task_struct *child,
 		cset->nr_tasks++;
 		css_set_move_task(child, NULL, cset, false);
 	} else {
+#ifdef CONFIG_DS_CGROUP_PIDS
+		ds_pids_charge(cset->dfl_cgrp, -1);
+#endif
 		put_css_set(cset);
 		cset = NULL;
 	}
@@ -6587,6 +6853,10 @@ void cgroup_release(struct task_struct *task)
 	} while_each_subsys_mask();
 
 	spin_lock_irq(&css_set_lock);
+#ifdef CONFIG_DS_CGROUP_PIDS
+	/* Match 5.15 pids_release(): zombies are counted until reaped. */
+	ds_pids_charge(task_css_set(task)->dfl_cgrp, -1);
+#endif
 	css_set_skip_task_iters(task_css_set(task), task);
 	list_del_init(&task->cg_list);
 	spin_unlock_irq(&css_set_lock);

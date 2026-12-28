@@ -1074,6 +1074,15 @@ config CGROUP_PIDS
 	  since the PIDs limit only affects a process's ability to fork, not to
 	  attach to a cgroup.
 
+config DS_CGROUP_PIDS
+	bool "Experimental ABI-preserving cgroup v2 PID limits"
+	depends on !CGROUP_PIDS
+	default n
+	help
+	  Provide Droidspaces-compatible v2 PID limits without registering a
+	  new subsystem or changing the size of cgroup/css_set. This is not
+	  a full cgroup controller implementation and is experimental.
+
 config CGROUP_RDMA
 	bool "RDMA controller"
 	help
