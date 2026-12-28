@@ -1886,7 +1886,7 @@ static struct ctl_table kern_table[] = {
 		.extra2		= SYSCTL_ONE,
 	},
 #endif
-#ifdef CONFIG_CFS_BANDWIDTH
+#if defined(CONFIG_CFS_BANDWIDTH) || defined(CONFIG_DS_CFS_BANDWIDTH)
 	{
 		.procname	= "sched_cfs_bandwidth_slice_us",
 		.data		= &sysctl_sched_cfs_bandwidth_slice,

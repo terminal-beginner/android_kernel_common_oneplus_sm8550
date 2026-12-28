@@ -641,11 +641,11 @@ void print_cfs_rq(struct seq_file *m, int cpu, struct cfs_rq *cfs_rq)
 			atomic_long_read(&cfs_rq->tg->load_avg));
 #endif
 #endif
-#ifdef CONFIG_CFS_BANDWIDTH
+#if defined(CONFIG_CFS_BANDWIDTH) || defined(CONFIG_DS_CFS_BANDWIDTH)
 	SEQ_printf(m, "  .%-30s: %d\n", "throttled",
-			cfs_rq->throttled);
+			ds_cfs_rq_bw(cfs_rq)->throttled);
 	SEQ_printf(m, "  .%-30s: %d\n", "throttle_count",
-			cfs_rq->throttle_count);
+			ds_cfs_rq_bw(cfs_rq)->throttle_count);
 #endif
 
 #ifdef CONFIG_FAIR_GROUP_SCHED

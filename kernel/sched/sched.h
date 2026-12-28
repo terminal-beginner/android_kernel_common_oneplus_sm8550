@@ -364,6 +364,12 @@ struct rt_rq;
 
 extern struct list_head task_groups;
 
+#ifdef CONFIG_DS_CFS_BANDWIDTH
+struct ds_cfs_bandwidth;
+#else
+#define ds_cfs_bandwidth cfs_bandwidth
+#endif
+
 struct cfs_bandwidth {
 #ifdef CONFIG_CFS_BANDWIDTH
 	raw_spinlock_t		lock;
@@ -490,10 +496,10 @@ extern void unregister_fair_sched_group(struct task_group *tg);
 extern void init_tg_cfs_entry(struct task_group *tg, struct cfs_rq *cfs_rq,
 			struct sched_entity *se, int cpu,
 			struct sched_entity *parent);
-extern void init_cfs_bandwidth(struct cfs_bandwidth *cfs_b);
+extern void init_cfs_bandwidth(struct ds_cfs_bandwidth *cfs_b);
 
-extern void __refill_cfs_bandwidth_runtime(struct cfs_bandwidth *cfs_b);
-extern void start_cfs_bandwidth(struct cfs_bandwidth *cfs_b);
+extern void __refill_cfs_bandwidth_runtime(struct ds_cfs_bandwidth *cfs_b);
+extern void start_cfs_bandwidth(struct ds_cfs_bandwidth *cfs_b);
 extern void unthrottle_cfs_rq(struct cfs_rq *cfs_rq);
 
 extern void unregister_rt_sched_group(struct task_group *tg);
@@ -532,6 +538,7 @@ static inline void set_task_rq_fair(struct sched_entity *se,
 
 #else /* CONFIG_CGROUP_SCHED */
 
+#define ds_cfs_bandwidth cfs_bandwidth
 struct cfs_bandwidth { };
 
 #endif	/* CONFIG_CGROUP_SCHED */
@@ -1164,6 +1171,8 @@ static inline int cpu_of(struct rq *rq)
 	return 0;
 #endif
 }
+
+#include "ds_bandwidth.h"
 
 #define MDF_PUSH	0x01
 

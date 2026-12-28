@@ -41,7 +41,7 @@ extern unsigned int sysctl_sched_uclamp_util_max;
 extern unsigned int sysctl_sched_uclamp_util_min_rt_default;
 #endif
 
-#ifdef CONFIG_CFS_BANDWIDTH
+#if defined(CONFIG_CFS_BANDWIDTH) || defined(CONFIG_DS_CFS_BANDWIDTH)
 extern unsigned int sysctl_sched_cfs_bandwidth_slice;
 #endif
 

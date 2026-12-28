@@ -147,14 +147,14 @@ static inline u64 rq_clock_pelt(struct rq *rq)
 	return rq->clock_pelt - rq->lost_idle_time;
 }
 
-#ifdef CONFIG_CFS_BANDWIDTH
+#if defined(CONFIG_CFS_BANDWIDTH) || defined(CONFIG_DS_CFS_BANDWIDTH)
 /* rq->task_clock normalized against any time this cfs_rq has spent throttled */
 static inline u64 cfs_rq_clock_pelt(struct cfs_rq *cfs_rq)
 {
-	if (unlikely(cfs_rq->throttle_count))
-		return cfs_rq->throttled_clock_pelt - cfs_rq->throttled_clock_pelt_time;
+	if (unlikely(ds_cfs_rq_bw(cfs_rq)->throttle_count))
+		return ds_cfs_rq_bw(cfs_rq)->throttled_clock_pelt - ds_cfs_rq_bw(cfs_rq)->throttled_clock_pelt_time;
 
-	return rq_clock_pelt(rq_of(cfs_rq)) - cfs_rq->throttled_clock_pelt_time;
+	return rq_clock_pelt(rq_of(cfs_rq)) - ds_cfs_rq_bw(cfs_rq)->throttled_clock_pelt_time;
 }
 #else
 static inline u64 cfs_rq_clock_pelt(struct cfs_rq *cfs_rq)

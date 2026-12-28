@@ -1014,6 +1014,15 @@ config CFS_BANDWIDTH
 	  restriction.
 	  See Documentation/scheduler/sched-bwc.rst for more information.
 
+config DS_CFS_BANDWIDTH
+	bool "Experimental ABI-preserving CFS bandwidth"
+	depends on FAIR_GROUP_SCHED && !CFS_BANDWIDTH
+	default n
+	help
+	  Use the native CFS quota algorithm with scheduler-private state
+	  outside GKI-visible structures. Experimental; leave disabled unless
+	  the device-specific ABI and module checks pass.
+
 config RT_GROUP_SCHED
 	bool "Group scheduling for SCHED_RR/FIFO"
 	depends on CGROUP_SCHED
