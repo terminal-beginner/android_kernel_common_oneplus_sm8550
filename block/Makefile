@@ -23,6 +23,9 @@ obj-$(CONFIG_BLK_CGROUP_IOCOST)	+= blk-iocost.o
 obj-$(CONFIG_MQ_IOSCHED_DEADLINE)	+= mq-deadline.o
 obj-$(CONFIG_MQ_IOSCHED_KYBER)	+= kyber-iosched.o
 obj-$(CONFIG_MQ_IOSCHED_ADIOS)	+= adios.o
+obj-$(CONFIG_MQ_IOSCHED_ADIOSV3)	+= adiosv3.o
+# v3 uses c99 declarations, 5.15 builds gnu89
+CFLAGS_adiosv3.o			:= -std=gnu11 -Wno-declaration-after-statement
 bfq-y				:= bfq-iosched.o bfq-wf2q.o bfq-cgroup.o
 obj-$(CONFIG_IOSCHED_BFQ)	+= bfq.o
 

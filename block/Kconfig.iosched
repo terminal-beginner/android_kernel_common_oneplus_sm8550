@@ -37,6 +37,13 @@ config MQ_IOSCHED_DEFAULT_ADIOS
 	help
 	  Enable the ADIOS I/O scheduler as the default scheduler for MQ I/O.
 
+config MQ_IOSCHED_ADIOSV3
+	tristate "Adaptive Deadline I/O scheduler v3"
+	default m
+	help
+	  ADIOS 3.3.0, registered as "adiosv3" so it can be built next to
+	  the version 4 scheduler and selected at runtime.
+
 config IOSCHED_BFQ
 	tristate "BFQ I/O scheduler"
 	help
