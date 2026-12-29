@@ -230,12 +230,21 @@ union adios_in_flight_rqs {
 	};
 };
 
+// List of requests with the same deadline in the deadline-sorted tree
+struct dl_group {
+	struct rb_node node;
+	struct list_head rqs;
+	u64 deadline;
+} __attribute__((aligned(64)));
+
 // Adios scheduler data
 struct adios_data {
 	spinlock_t pq_lock;
 	struct list_head prio_queue[2];
 
 	struct rb_root_cached dl_tree[2];
+	/* used when the slab fails on an empty tree, one per tree */
+	struct dl_group dl_fallback[2];
 	spinlock_t lock;
 	s64 dl_bias;
 	s32 dl_prio[2];
@@ -281,13 +290,6 @@ struct adios_data {
 
 	struct request_queue *queue;
 };
-
-// List of requests with the same deadline in the deadline-sorted tree
-struct dl_group {
-	struct rb_node node;
-	struct list_head rqs;
-	u64 deadline;
-} __attribute__((aligned(64)));
 
 // Structure to hold scheduler-specific data for each request
 struct adios_rq_data {
@@ -758,8 +760,15 @@ static void add_to_dl_tree(
 	dlg = rb_entry_safe(parent, struct dl_group, node);
 	if (!dlg || dlg->deadline != deadline) {
 		dlg = kmem_cache_zalloc(ad->dl_group_pool, GFP_ATOMIC);
-		if (!dlg)
-			return;
+		if (unlikely(!dlg)) {
+			/* never drop the request, share a neighbour's group */
+			if (parent) {
+				dlg = rb_entry(parent, struct dl_group, node);
+				goto found;
+			}
+			/* the tree is empty, so the fallback is unused */
+			dlg = &ad->dl_fallback[dl_idx];
+		}
 		dlg->deadline = deadline;
 		INIT_LIST_HEAD(&dlg->rqs);
 		rb_link_node(&dlg->node, parent, link);
@@ -783,7 +792,8 @@ static void del_from_dl_tree(
 	list_del_init(&rd->dl_node);
 	if (list_empty(&dlg->rqs)) {
 		rb_erase_cached(&dlg->node, root);
-		kmem_cache_free(ad->dl_group_pool, dlg);
+		if (dlg != &ad->dl_fallback[dl_idx])
+			kmem_cache_free(ad->dl_group_pool, dlg);
 	}
 	rd->dl_group = NULL;
 
@@ -1401,6 +1411,24 @@ static void adios_completed_request(struct request *rq, u64 now) {
 	timer_reduce(&ad->update_timer, jiffies + msecs_to_jiffies(100));
 }
 
+/*
+ * the request goes back to the queue and gets accounted again when it is
+ * inserted, so take it out of the in flight total now
+ */
+static void adios_requeue_request(struct request *rq) {
+	struct adios_data *ad = rq->q->elevator->elevator_data;
+	struct adios_rq_data *rd = get_rq_data(rq);
+	union adios_in_flight_rqs ifr = { .scalar = 0 };
+
+	if (!rd->managed)
+		return;
+
+	ifr.count = 1;
+	ifr.total_pred_lat = rd->pred_lat;
+	atomic64_sub(ifr.scalar, &ad->in_flight_rqs.atomic);
+	rd->managed = false;
+}
+
 // Clean up after a request is finished
 static void adios_finish_request(struct request *rq) {
 	struct adios_data *ad = rq->q->elevator->elevator_data;
@@ -1971,6 +1999,7 @@ static struct elevator_type mq_adios = {
 		.prepare_request	= adios_prepare_request,
 		.dispatch_request	= adios_dispatch_request,
 		.completed_request	= adios_completed_request,
+		.requeue_request	= adios_requeue_request,
 		.finish_request		= adios_finish_request,
 		.has_work			= adios_has_work,
 		.init_hctx			= adios_init_hctx,
