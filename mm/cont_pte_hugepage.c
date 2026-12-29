@@ -3015,6 +3015,7 @@ static int __init cmdline_parse_prjname(char *p)
 		NULL,
 	};
 	static const char *other_prjs[] = {
+		"23861",	/* OnePlus 12R (aston) */
 		NULL,
 	};
 	int i = 0;
