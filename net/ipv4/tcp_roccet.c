@@ -281,6 +281,8 @@ static void roccet_reset(struct sock *sk, struct roccettcp *ca)
 	ca->is_in_initial_launch = prev_is_in_initial_launch;
 }
 
+static void roccet_update_pacing_rate(struct sock *sk);
+
 static void roccet_init(struct sock *sk)
 {
 	struct roccettcp *ca = inet_csk_ca(sk);
@@ -294,6 +296,7 @@ static void roccet_init(struct sock *sk)
 	if (initial_ssthresh)
 		WRITE_ONCE(tcp_sk(sk)->snd_ssthresh, initial_ssthresh);
 
+	roccet_update_pacing_rate(sk);
 	cmpxchg(&sk->sk_pacing_status, SK_PACING_NONE, SK_PACING_NEEDED);
 }
 
@@ -1257,6 +1260,7 @@ static void roccet_update_pacing_rate(struct sock *sk)
 	struct roccettcp *ca = inet_csk_ca(sk);
 	struct tcp_sock *tp = tcp_sk(sk);
 	u64 rate;
+	u32 srtt_us;
 
 	/* set sk_pacing_rate to 200 % of current rate (mss * cwnd / srtt) */
 	rate = (u64)tp->mss_cache * ((div64_u64(USEC_PER_SEC, 100) << 3));
@@ -1284,8 +1288,11 @@ static void roccet_update_pacing_rate(struct sock *sk)
 
 	rate *= max(tcp_snd_cwnd(tp), tp->packets_out);
 
-	if (likely(tp->srtt_us))
-		do_div(rate, tp->srtt_us);
+	/* Match the nominal 1 ms RTT used by BBR before the first sample.
+	 * TCP stores srtt_us scaled by eight.
+	 */
+	srtt_us = tp->srtt_us ? tp->srtt_us : USEC_PER_MSEC << 3;
+	do_div(rate, srtt_us);
 
 	/* WRITE_ONCE() is needed because sch_fq fetches sk_pacing_rate
 	 * without any lock. We want to make sure compiler won't store
@@ -1323,6 +1330,10 @@ static void roccet_control(struct sock *sk,
 
 	u32 now = jiffies_to_usecs(tcp_jiffies32);
 	enum roccet_state prev_state = ca->state;
+
+	/* The SYN-ACK can reach cong_control before roccet_init(). */
+	if (!inet_csk(sk)->icsk_ca_initialized)
+		return;
 
 	/* Update ack rate. Even on no new acks/sacks. */
 	update_ack_rate(ca, rs->acked_sacked, now);
