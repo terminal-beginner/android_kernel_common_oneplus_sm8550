@@ -11,6 +11,7 @@
 #include <linux/gpio/consumer.h>
 #include <linux/reset-controller.h>
 #include <linux/devfreq.h>
+#include <linux/module.h>
 
 #include "ufshcd.h"
 #include "ufshcd-pltfrm.h"
@@ -38,6 +39,11 @@ enum {
 };
 
 static struct ufs_qcom_host *ufs_qcom_hosts[MAX_UFS_QCOM_HOSTS];
+
+/* Experimental opt-in: preserve stock runtime PM until device validation. */
+static bool ufs_qcom_rpm_autosuspend;
+module_param_named(rpm_autosuspend, ufs_qcom_rpm_autosuspend, bool, 0444);
+MODULE_PARM_DESC(rpm_autosuspend, "Opt in to UFS runtime autosuspend at probe");
 
 static void ufs_qcom_get_default_testbus_cfg(struct ufs_qcom_host *host);
 static int ufs_qcom_set_dme_vs_core_clk_ctrl_clear_div(struct ufs_hba *hba,
@@ -872,6 +878,8 @@ static void ufs_qcom_set_caps(struct ufs_hba *hba)
 	hba->caps |= UFSHCD_CAP_WB_EN;
 	hba->caps |= UFSHCD_CAP_CRYPTO;
 	hba->caps |= UFSHCD_CAP_AGGR_POWER_COLLAPSE;
+	if (ufs_qcom_rpm_autosuspend)
+		hba->caps |= UFSHCD_CAP_RPM_AUTOSUSPEND;
 
 	if (host->hw_ver.major >= 0x2) {
 		host->caps = UFS_QCOM_CAP_QUNIPRO |
