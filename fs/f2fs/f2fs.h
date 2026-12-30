@@ -2118,6 +2118,9 @@ struct f2fs_sb_info {
 	int appboost;
 	unsigned int appboost_max_blocks;
 #endif
+
+	/* Optional bounded block-age hints, allocated only at mount. */
+	struct f2fs_age_cache *age_cache;
 };
 
 #ifdef CONFIG_F2FS_FAULT_INJECTION
@@ -4136,6 +4139,8 @@ void f2fs_destroy_node_manager_caches(void);
 /*
  * segment.c
  */
+int f2fs_init_age_cache(struct f2fs_sb_info *sbi);
+void f2fs_destroy_age_cache(struct f2fs_sb_info *sbi);
 bool f2fs_need_SSR(struct f2fs_sb_info *sbi);
 int f2fs_commit_atomic_write(struct inode *inode);
 void f2fs_abort_atomic_write(struct inode *inode, bool clean);

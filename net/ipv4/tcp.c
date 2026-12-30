@@ -1759,10 +1759,7 @@ void tcp_update_recv_tstamps(struct sk_buff *skb,
 static bool tcp_want_rx_tstamp(const struct sock *sk,
 			       const struct sk_buff *skb)
 {
-	return TCP_SKB_CB(skb)->has_rxtstamp &&
-		(sock_flag(sk, SOCK_RCVTSTAMP) ||
-		 (READ_ONCE(sk->sk_tsflags) &
-		  (SOF_TIMESTAMPING_SOFTWARE | SOF_TIMESTAMPING_RAW_HARDWARE)));
+	return TCP_SKB_CB(skb)->has_rxtstamp && tcp_want_rx_tstamp_cmsg(sk);
 }
 
 #ifdef CONFIG_MMU
