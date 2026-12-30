@@ -416,6 +416,8 @@ pipe_write(struct kiocb *iocb, struct iov_iter *from)
 {
 	struct file *filp = iocb->ki_filp;
 	struct pipe_inode_info *pipe = filp->private_data;
+	struct page *prealloc[8];
+	unsigned int nr_prealloc = 0;
 	unsigned int head;
 	ssize_t ret = 0;
 	size_t total_len = iov_iter_count(from);
@@ -438,6 +440,24 @@ pipe_write(struct kiocb *iocb, struct iov_iter *from)
 	/* Null write succeeds. */
 	if (unlikely(total_len == 0))
 		return 0;
+
+	/*
+	 * Move bounded, memcg-accounted allocations outside the pipe mutex
+	 * for multi-page writes. Keep the original allocation fallback.
+	 */
+	if (total_len > PAGE_SIZE && !(filp->f_flags & O_NONBLOCK)) {
+		unsigned int want = min_t(size_t, DIV_ROUND_UP(total_len, PAGE_SIZE),
+					  ARRAY_SIZE(prealloc));
+
+		while (nr_prealloc < want) {
+			struct page *page = alloc_page(GFP_HIGHUSER | __GFP_ACCOUNT |
+						       __GFP_NORETRY | __GFP_NOWARN);
+
+			if (!page)
+				break;
+			prealloc[nr_prealloc++] = page;
+		}
+	}
 
 	__pipe_lock(pipe);
 
@@ -497,7 +517,10 @@ pipe_write(struct kiocb *iocb, struct iov_iter *from)
 			int copied;
 
 			if (!page) {
-				page = alloc_page(GFP_HIGHUSER | __GFP_ACCOUNT);
+				if (nr_prealloc)
+					page = prealloc[--nr_prealloc];
+				else
+					page = alloc_page(GFP_HIGHUSER | __GFP_ACCOUNT);
 				if (unlikely(!page)) {
 					ret = ret ? : -ENOMEM;
 					break;
@@ -580,7 +603,11 @@ pipe_write(struct kiocb *iocb, struct iov_iter *from)
 out:
 	if (pipe_full(pipe->head, pipe->tail, pipe->max_usage))
 		wake_next_writer = false;
+	if (!pipe->tmp_page && nr_prealloc)
+		pipe->tmp_page = prealloc[--nr_prealloc];
 	__pipe_unlock(pipe);
+	while (nr_prealloc)
+		put_page(prealloc[--nr_prealloc]);
 
 	/*
 	 * If we do do a wakeup event, we do a 'sync' wakeup, because we
