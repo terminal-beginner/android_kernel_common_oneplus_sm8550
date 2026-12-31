@@ -9725,6 +9725,20 @@ int ufshcd_init(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq)
 	if (err)
 		goto out_error;
 
+	/*
+	 * Downstream Qualcomm host drivers use -1 when the DT does not
+	 * supply a PM level. Preserve valid overrides, including level 0,
+	 * but restore defaults for any invalid/unset level.
+	 */
+	if ((unsigned int)hba->rpm_lvl >= UFS_PM_LVL_MAX)
+		hba->rpm_lvl = ufs_get_desired_pm_lvl_for_dev_link_state(
+						UFS_SLEEP_PWR_MODE,
+						UIC_LINK_HIBERN8_STATE);
+	if ((unsigned int)hba->spm_lvl >= UFS_PM_LVL_MAX)
+		hba->spm_lvl = ufs_get_desired_pm_lvl_for_dev_link_state(
+						UFS_SLEEP_PWR_MODE,
+						UIC_LINK_HIBERN8_STATE);
+
 	/* Read capabilities registers */
 	err = ufshcd_hba_capabilities(hba);
 	if (err)
