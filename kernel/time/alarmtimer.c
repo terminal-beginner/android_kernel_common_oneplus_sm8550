@@ -27,9 +27,9 @@
 #include <linux/compat.h>
 #include <linux/module.h>
 #include <linux/time_namespace.h>
-#include <linux/suspend.h>
 
 #include "posix-timers.h"
+#include "alarmtimer_pm.h"
 
 #define CREATE_TRACE_POINTS
 #include <trace/events/alarmtimer.h>
@@ -284,18 +284,14 @@ static ktime_t alarmtimer_get_next_delta(ktime_t min, ktime_t *expires,
 	return min;
 }
 
-static int alarmtimer_pm_notify(struct notifier_block *nb,
-				unsigned long action, void *unused)
+int alarmtimer_prepare_suspend(void)
 {
 	struct device *dev;
 	unsigned long flags;
 
-	if (action != PM_SUSPEND_PREPARE)
-		return NOTIFY_DONE;
-
 	dev = READ_ONCE(alarmtimer_dev);
 	if (!dev)
-		return NOTIFY_DONE;
+		return 0;
 
 	/* Discard a stale freezer deadline from an aborted suspend. */
 	spin_lock_irqsave(&freezer_delta_lock, flags);
@@ -304,14 +300,9 @@ static int alarmtimer_pm_notify(struct notifier_block *nb,
 
 	if (alarmtimer_keep_awake(dev,
 			alarmtimer_get_next_delta(KTIME_MAX, NULL, NULL)))
-		return notifier_from_errno(-EBUSY);
+		return -EBUSY;
 
-	return NOTIFY_OK;
-}
-
-static void __init alarmtimer_pm_notifier_setup(void)
-{
-	pm_notifier(alarmtimer_pm_notify, 0);
+	return 1;
 }
 
 /**
