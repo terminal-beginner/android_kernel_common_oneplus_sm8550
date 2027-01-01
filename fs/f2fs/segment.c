@@ -13,6 +13,7 @@
 #include <linux/kthread.h>
 #include <linux/swap.h>
 #include <linux/timer.h>
+#include <linux/jiffies.h>
 #include <linux/freezer.h>
 #include <linux/sched/signal.h>
 #include <linux/random.h>
@@ -1722,6 +1723,7 @@ static int issue_discard_thread(void *data)
 	wait_queue_head_t *q = &dcc->discard_wait_queue;
 	struct discard_policy dpolicy;
 	unsigned int wait_ms = dcc->min_discard_issue_time;
+	unsigned long timeout;
 	int issued;
 
 	set_freezable();
@@ -1734,13 +1736,18 @@ static int issue_discard_thread(void *data)
 			__init_discard_policy(sbi, &dpolicy, DPOLICY_BG,
 						dcc->discard_granularity);
 
-		if (!atomic_read(&dcc->discard_cmd_cnt))
-		       wait_ms = dpolicy.max_interval;
+		if (!atomic_read(&dcc->discard_cmd_cnt)) {
+			wait_ms = dpolicy.max_interval;
+			timeout = msecs_to_jiffies(wait_ms);
+			if (dpolicy.type == DPOLICY_BG && wait_ms >= 1000)
+				timeout = round_jiffies_up_relative(timeout);
+		} else {
+			timeout = msecs_to_jiffies(wait_ms);
+		}
 
 		wait_event_interruptible_timeout(*q,
 				kthread_should_stop() || freezing(current) ||
-				dcc->discard_wake,
-				msecs_to_jiffies(wait_ms));
+				dcc->discard_wake, timeout);
 
 		if (dcc->discard_wake)
 			dcc->discard_wake = 0;
