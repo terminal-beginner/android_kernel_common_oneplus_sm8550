@@ -27,6 +27,7 @@
 #include <linux/compat.h>
 #include <linux/module.h>
 #include <linux/time_namespace.h>
+#include <linux/suspend.h>
 
 #include "posix-timers.h"
 
@@ -61,6 +62,7 @@ static DEFINE_SPINLOCK(freezer_delta_lock);
 /* rtc timer and device for setting alarm wakeups at suspend */
 static struct rtc_timer		rtctimer;
 static struct rtc_device	*rtcdev;
+static struct device *alarmtimer_dev;
 static DEFINE_SPINLOCK(rtcdev_lock);
 
 /**
@@ -112,6 +114,7 @@ static int alarmtimer_rtc_add_device(struct device *dev,
 		rtcdev = rtc;
 		/* hold a reference so it doesn't go away */
 		get_device(dev);
+		WRITE_ONCE(alarmtimer_dev, &pdev->dev);
 		pdev = NULL;
 	} else {
 		ret = -1;
@@ -248,6 +251,69 @@ static bool alarmtimer_keep_awake(struct device *dev, ktime_t delta)
 	return true;
 }
 
+/* Copy expiry under the base lock; the timer may be freed afterwards. */
+static ktime_t alarmtimer_get_next_delta(ktime_t min, ktime_t *expires,
+					 int *type)
+{
+	int i;
+
+	for (i = 0; i < ALARM_NUMTYPE; i++) {
+		struct alarm_base *base = &alarm_bases[i];
+		struct timerqueue_node *next;
+		unsigned long flags;
+		ktime_t expiry, delta;
+
+		spin_lock_irqsave(&base->lock, flags);
+		next = timerqueue_getnext(&base->timerqueue);
+		if (!next) {
+			spin_unlock_irqrestore(&base->lock, flags);
+			continue;
+		}
+		expiry = next->expires;
+		spin_unlock_irqrestore(&base->lock, flags);
+
+		delta = ktime_sub(expiry, base->get_ktime());
+		if (delta < min) {
+			min = delta;
+			if (expires)
+				*expires = expiry;
+			if (type)
+				*type = i;
+		}
+	}
+	return min;
+}
+
+static int alarmtimer_pm_notify(struct notifier_block *nb,
+				unsigned long action, void *unused)
+{
+	struct device *dev;
+	unsigned long flags;
+
+	if (action != PM_SUSPEND_PREPARE)
+		return NOTIFY_DONE;
+
+	dev = READ_ONCE(alarmtimer_dev);
+	if (!dev)
+		return NOTIFY_DONE;
+
+	/* Discard a stale freezer deadline from an aborted suspend. */
+	spin_lock_irqsave(&freezer_delta_lock, flags);
+	freezer_delta = 0;
+	spin_unlock_irqrestore(&freezer_delta_lock, flags);
+
+	if (alarmtimer_keep_awake(dev,
+			alarmtimer_get_next_delta(KTIME_MAX, NULL, NULL)))
+		return notifier_from_errno(-EBUSY);
+
+	return NOTIFY_OK;
+}
+
+static void __init alarmtimer_pm_notifier_setup(void)
+{
+	pm_notifier(alarmtimer_pm_notify, 0);
+}
+
 /**
  * alarmtimer_suspend - Suspend time callback
  * @dev: unused
@@ -260,13 +326,13 @@ static bool alarmtimer_keep_awake(struct device *dev, ktime_t delta)
 static int alarmtimer_suspend(struct device *dev)
 {
 	ktime_t min, now, expires;
-	int i, ret, type;
+	int ret, type;
 	struct rtc_device *rtc;
 	unsigned long flags;
 	struct rtc_time tm;
 
 	spin_lock_irqsave(&freezer_delta_lock, flags);
-	min = freezer_delta;
+	min = freezer_delta ? freezer_delta : KTIME_MAX;
 	expires = freezer_expires;
 	type = freezer_alarmtype;
 	freezer_delta = 0;
@@ -277,25 +343,8 @@ static int alarmtimer_suspend(struct device *dev)
 	if (!rtc)
 		return 0;
 
-	/* Find the soonest timer to expire*/
-	for (i = 0; i < ALARM_NUMTYPE; i++) {
-		struct alarm_base *base = &alarm_bases[i];
-		struct timerqueue_node *next;
-		ktime_t delta;
-
-		spin_lock_irqsave(&base->lock, flags);
-		next = timerqueue_getnext(&base->timerqueue);
-		spin_unlock_irqrestore(&base->lock, flags);
-		if (!next)
-			continue;
-		delta = ktime_sub(next->expires, base->get_ktime());
-		if (!min || (delta < min)) {
-			expires = next->expires;
-			min = delta;
-			type = i;
-		}
-	}
-	if (min == 0)
+	min = alarmtimer_get_next_delta(min, &expires, &type);
+	if (min == KTIME_MAX)
 		return 0;
 
 	if (alarmtimer_keep_awake(dev, min))
@@ -321,12 +370,16 @@ static int alarmtimer_resume(struct device *dev)
 	struct rtc_device *rtc;
 
 	rtc = alarmtimer_get_rtcdev();
-	if (rtc)
+	if (rtc) {
 		rtc_timer_cancel(rtc, &rtctimer);
+		alarmtimer_keep_awake(dev,
+			alarmtimer_get_next_delta(KTIME_MAX, NULL, NULL));
+	}
 	return 0;
 }
 
 #else
+static inline void alarmtimer_pm_notifier_setup(void) { }
 static int alarmtimer_suspend(struct device *dev)
 {
 	return 0;
@@ -972,6 +1025,7 @@ static int __init alarmtimer_init(void)
 	if (error)
 		goto out_if;
 
+	alarmtimer_pm_notifier_setup();
 	return 0;
 out_if:
 	alarmtimer_rtc_interface_remove();
