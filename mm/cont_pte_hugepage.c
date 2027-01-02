@@ -45,6 +45,15 @@
 #define MEM_SIZE_8G  (8ul * SZ_1G)
 #define MEM_SIZE_12G (12ul * SZ_1G)
 #define MEM_SIZE_16G (16ul * SZ_1G)
+
+/* Aston 8 GiB: size the dedicated pool from usable RAM, with a hard CMA cap. */
+#define ASTON_CHP_MIN_MEM (6ul * SZ_1G)
+#define ASTON_CHP_CMA_MIN (128ul * SZ_1M)
+#define ASTON_CHP_CMA_MAX (256ul * SZ_1M)
+#define ASTON_CHP_BOOT_BUDDY (256ul * SZ_1M)
+#define ASTON_CHP_STABLE_BUDDY (128ul * SZ_1M)
+#define ASTON_CHP_HIGH (48ul * SZ_1M)
+#define ASTON_CHP_MIN_BUDDY (16ul * SZ_1M)
 /* The default chunk size is 64M, avg cma chunk refill time 747ms */
 #define CONT_PTE_CMA_CHUNK_ORDER	14
 #define CONT_PTE_CMA_CHUNK_SIZE		(1 << (CONT_PTE_CMA_CHUNK_ORDER + PAGE_SHIFT))
@@ -90,6 +99,9 @@ static unsigned long sysctl_max_chp_buddy_count;
 unsigned long cont_pte_pool_cma_size;
 static unsigned long cmdline_cont_pte_sup_mem = CONT_PTE_SUP_MEM_SIZE;
 static bool cmdline_cont_pte_sup_prjname;
+static bool cmdline_cont_pte_sup_mem_set;
+static bool cmdline_aston;
+static bool aston_low_ram_chp;
 static bool cmdline_cont_pte_hugepage_enable = true;
 bool cma_chunk_refill_ready;
 
@@ -377,25 +389,30 @@ static struct page *huge_page_pool_fetch(struct huge_page_pool *pool)
 }
 #endif
 
+static inline unsigned long chp_stable_buddy_limit(void)
+{
+	return M2N(aston_low_ram_chp ? ASTON_CHP_STABLE_BUDDY : 300ul * SZ_1M);
+}
+
 static unsigned long peak_chp_nr;
 static struct page *alloc_chp_from_buddy(void)
 {
 	struct page *page;
 	int i;
 	unsigned long nr = chp_page_state(HPAGE_POOL_BUDDY);
+	unsigned long stable_limit = chp_stable_buddy_limit();
 	static unsigned long peak_jiffies;
 
 	if (nr > sysctl_max_chp_buddy_count)
 		return NULL;
 
-#define STABLE_MAX_BUDDY_USAGE M2N(300 * SZ_1M)
 	/*
 	 * at boot stage, we allow more buddy memory to be used as hugepages.
 	 * once it reaches the peak, we lower the size to the number a stable
 	 * fragmentized buddy can lend to hugepages
 	 */
-	if (sysctl_max_chp_buddy_count != STABLE_MAX_BUDDY_USAGE) {
-		if (nr > STABLE_MAX_BUDDY_USAGE && nr > peak_chp_nr) {
+	if (sysctl_max_chp_buddy_count != stable_limit) {
+		if (nr > stable_limit && nr > peak_chp_nr) {
 			peak_jiffies = jiffies;
 			peak_chp_nr = nr;
 		}
@@ -406,11 +423,15 @@ static struct page *alloc_chp_from_buddy(void)
 		 */
 		if ((nr >= sysctl_max_chp_buddy_count) ||
 		    (peak_jiffies != 0 && (jiffies - peak_jiffies) > 10 * HZ)) {
-			sysctl_max_chp_buddy_count = STABLE_MAX_BUDDY_USAGE;
+			sysctl_max_chp_buddy_count = stable_limit;
 			pr_info("cont_pte_hugepage: lower max buddy usage to %ld from peak %ld\n",
 				sysctl_max_chp_buddy_count, peak_chp_nr);
 		}
 	}
+
+	/* Once the smaller Aston budget is reached, fall back to normal pages. */
+	if (aston_low_ram_chp && nr >= READ_ONCE(sysctl_max_chp_buddy_count))
+		return NULL;
 
 	/* The slow path of the pool doesn't do any reclamation */
 	page = alloc_pages(HIGH_ORDER_GFP, HPAGE_CONT_PTE_ORDER);
@@ -535,10 +556,10 @@ static int huge_page_pool_init(struct huge_page_pool *pool)
 #ifdef CONFIG_CONT_PTE_HUGEPAGE_ON_QEMU
 	pool->high = M2N(SZ_4M);
 #else
-	pool->high = M2N(90 * SZ_1M);
+	pool->high = M2N(aston_low_ram_chp ? ASTON_CHP_HIGH : 90ul * SZ_1M);
 #endif
-	pool->min_buddy = M2N(32 * SZ_1M);
-	sysctl_max_chp_buddy_count = M2N(3 * SZ_512M);
+	pool->min_buddy = M2N(aston_low_ram_chp ? ASTON_CHP_MIN_BUDDY : 32ul * SZ_1M);
+	sysctl_max_chp_buddy_count = M2N(aston_low_ram_chp ? ASTON_CHP_BOOT_BUDDY : 3ul * SZ_512M);
 	/* wakeup kthread on count < low, low = 3/4 high */
 	pool->low = pool->high * 3 / 4;
 #if CONFIG_POOL_ASYNC_RECLAIM
@@ -1242,7 +1263,7 @@ struct page *alloc_cont_pte_hugepage(gfp_t gfp_mask)
 	 */
 	if (!page) {
 		/* slow path almost always fails once system gets stable */
-		if (sysctl_max_chp_buddy_count != STABLE_MAX_BUDDY_USAGE) {
+		if (sysctl_max_chp_buddy_count != chp_stable_buddy_limit()) {
 			count_vm_chp_event(CHP_PAGE_ALLOC_SLOWPATH);
 			page = alloc_chp_from_buddy();
 		}
@@ -2928,6 +2949,14 @@ static int proc_stat_show(struct seq_file *s, void *v)
 	seq_printf(s, "  swpin_fallback_fault_retry: %llu\n", cnt);
 #endif
 
+	if (aston_low_ram_chp) {
+		seq_printf(s, "aston_low_ram_profile %d\n", aston_low_ram_chp);
+		seq_printf(s, "buddy_limit_mib %lu\n",
+			   READ_ONCE(sysctl_max_chp_buddy_count) * HPAGE_CONT_PTE_SIZE / SZ_1M);
+		seq_printf(s, "stable_buddy_limit_mib %lu\n",
+			   chp_stable_buddy_limit() * HPAGE_CONT_PTE_SIZE / SZ_1M);
+	}
+
 	return 0;
 }
 
@@ -3005,6 +3034,7 @@ early_param("cont_pte_cma", cmdline_parse_cont_pte_cma);
 static int __init cmdline_parse_cont_pte_sup_mem(char *p)
 {
 	cmdline_cont_pte_sup_mem = memparse(p, &p);
+	cmdline_cont_pte_sup_mem_set = !!cmdline_cont_pte_sup_mem;
 	return 0;
 }
 early_param("cmdline_cont_pte_sup_mem", cmdline_parse_cont_pte_sup_mem);
@@ -3023,6 +3053,7 @@ static int __init cmdline_parse_prjname(char *p)
 	int i = 0;
 
 	cmdline_cont_pte_sup_prjname = false;
+	cmdline_aston = p && !strcmp(p, "23861");
 	supported_oat_hugepage = false;
 
 	for (i = 0; cn_prjs[i] && p; i++) {
@@ -3047,30 +3078,30 @@ out:
 }
 early_param("oplusboot.prjname", cmdline_parse_prjname);
 
+static unsigned long __init aston_chp_cma_size(unsigned long usable)
+{
+	/* One thirty-second of usable RAM, aligned to the existing CMA chunk. */
+	return ALIGN_DOWN(clamp(usable / 32, ASTON_CHP_CMA_MIN,
+				ASTON_CHP_CMA_MAX), CONT_PTE_CMA_CHUNK_SIZE);
+}
+
 void __init cont_pte_cma_reserve(void)
 {
 	int res;
-	unsigned long phys_mem_sub_reserved_size = memblock_phys_mem_size() -
-		memblock_reserved_size();
+	unsigned long phys = memblock_phys_mem_size();
+	unsigned long reserved = memblock_reserved_size();
+	unsigned long phys_mem_sub_reserved_size;
+	unsigned long dalvik_reduction = ALIGN_DOWN(SZ_512M, CONT_PTE_CMA_CHUNK_SIZE);
 
-	if (cont_pte_pool_cma_size == 0) {
-		/*setup cont_pte_pool_cma_size by ddr size*/
-		if ((phys_mem_sub_reserved_size > MEM_SIZE_8G) && (phys_mem_sub_reserved_size <  MEM_SIZE_12G)) {
-			cont_pte_pool_cma_size = ALIGN_DOWN(phys_mem_sub_reserved_size * 1 / 4 - SZ_512M,
-							    CONT_PTE_CMA_CHUNK_SIZE);
-			if (supported_oat_hugepage)
-				cont_pte_pool_cma_size += SZ_512M;
-		} else if ((phys_mem_sub_reserved_size > MEM_SIZE_12G) && (phys_mem_sub_reserved_size <  MEM_SIZE_16G)) {
-			cont_pte_pool_cma_size = ALIGN_DOWN(phys_mem_sub_reserved_size * 1 / 4,
-							    CONT_PTE_CMA_CHUNK_SIZE);
-		} else {
-			cont_pte_pool_cma_size = ALIGN_DOWN(phys_mem_sub_reserved_size * 1 / 4 + SZ_1G,
-							    CONT_PTE_CMA_CHUNK_SIZE);
-		}
-	}
+	if (reserved >= phys)
+		return;
+	phys_mem_sub_reserved_size = phys - reserved;
 
-	if (cmdline_cont_pte_sup_mem == 0)
-		cmdline_cont_pte_sup_mem = CONT_PTE_SUP_MEM_SIZE;
+	/* Only the low-RAM Aston SKU; leave all larger devices on the stock path. */
+	aston_low_ram_chp = cmdline_aston && phys <= MEM_SIZE_8G;
+	if (!cmdline_cont_pte_sup_mem_set)
+		cmdline_cont_pte_sup_mem = aston_low_ram_chp ?
+			ASTON_CHP_MIN_MEM : CONT_PTE_SUP_MEM_SIZE;
 
 	if (!cmdline_cont_pte_sup_prjname || !cmdline_cont_pte_hugepage_enable ||
 	    phys_mem_sub_reserved_size < cmdline_cont_pte_sup_mem) {
@@ -3078,8 +3109,42 @@ void __init cont_pte_cma_reserve(void)
 		return;
 	}
 
-	/* remove 512M if disable chp on dalvik heap. */
-	cont_pte_pool_cma_size -= ALIGN_DOWN(SZ_512M, CONT_PTE_CMA_CHUNK_SIZE);
+	if (aston_low_ram_chp && !cont_pte_pool_cma_size) {
+		/* This is the final size, not the stock pre-Dalvik-reduction size. */
+		cont_pte_pool_cma_size = aston_chp_cma_size(phys_mem_sub_reserved_size);
+	} else {
+		if (cont_pte_pool_cma_size == 0) {
+			/*setup cont_pte_pool_cma_size by ddr size*/
+			if ((phys_mem_sub_reserved_size > MEM_SIZE_8G) && (phys_mem_sub_reserved_size <  MEM_SIZE_12G)) {
+				cont_pte_pool_cma_size = ALIGN_DOWN(phys_mem_sub_reserved_size * 1 / 4 - SZ_512M,
+								    CONT_PTE_CMA_CHUNK_SIZE);
+				if (supported_oat_hugepage)
+					cont_pte_pool_cma_size += SZ_512M;
+			} else if ((phys_mem_sub_reserved_size > MEM_SIZE_12G) && (phys_mem_sub_reserved_size <  MEM_SIZE_16G)) {
+				cont_pte_pool_cma_size = ALIGN_DOWN(phys_mem_sub_reserved_size * 1 / 4,
+								    CONT_PTE_CMA_CHUNK_SIZE);
+			} else {
+				cont_pte_pool_cma_size = ALIGN_DOWN(phys_mem_sub_reserved_size * 1 / 4 + SZ_1G,
+								    CONT_PTE_CMA_CHUNK_SIZE);
+			}
+		}
+
+		/* Preserve the stock meaning of an explicit cont_pte_cma value. */
+		if (cont_pte_pool_cma_size <= dalvik_reduction) {
+			chp_logi("cont_pte_cma too small after Dalvik reduction\n");
+			return;
+		}
+		cont_pte_pool_cma_size -= dalvik_reduction;
+		if (aston_low_ram_chp)
+			cont_pte_pool_cma_size = min(cont_pte_pool_cma_size,
+						    ASTON_CHP_CMA_MAX);
+	}
+
+	if (!cont_pte_pool_cma_size ||
+	    (aston_low_ram_chp && cont_pte_pool_cma_size < ASTON_CHP_CMA_MIN)) {
+		chp_logi("cont_pte_cma: pool below minimum, leaving CHP disabled\n");
+		return;
+	}
 
 	res = cma_declare_contiguous(0, cont_pte_pool_cma_size, 0, 0,
 			HPAGE_CONT_PTE_ORDER, false, "cont_pte",
@@ -3092,6 +3157,9 @@ void __init cont_pte_cma_reserve(void)
 	static_branch_enable(&cont_pte_huge_page_enabled_key);
 	chp_logi("cont_pte_cma: reserved %lu MiB\n",
 		 cont_pte_pool_cma_size / SZ_1M);
+	if (aston_low_ram_chp)
+		chp_logi("Aston low-RAM profile: usable %lu MiB, boot buddy 256 MiB, stable buddy 128 MiB\n",
+			 phys_mem_sub_reserved_size / SZ_1M);
 }
 
 static bool __find_uid_in_blacklist(uid_t uid)
