@@ -49,7 +49,7 @@
 /* Aston 8 GiB: size the dedicated pool from usable RAM, with a hard CMA cap. */
 #define ASTON_CHP_MIN_MEM (6ul * SZ_1G)
 #define ASTON_CHP_CMA_MIN (128ul * SZ_1M)
-#define ASTON_CHP_CMA_MAX (256ul * SZ_1M)
+#define ASTON_CHP_CMA_MAX (384ul * SZ_1M)
 #define ASTON_CHP_BOOT_BUDDY (256ul * SZ_1M)
 #define ASTON_CHP_STABLE_BUDDY (128ul * SZ_1M)
 #define ASTON_CHP_HIGH (48ul * SZ_1M)
@@ -3080,9 +3080,10 @@ early_param("oplusboot.prjname", cmdline_parse_prjname);
 
 static unsigned long __init aston_chp_cma_size(unsigned long usable)
 {
-	/* One thirty-second of usable RAM, aligned to the existing CMA chunk. */
-	return ALIGN_DOWN(clamp(usable / 32, ASTON_CHP_CMA_MIN,
-				ASTON_CHP_CMA_MAX), CONT_PTE_CMA_CHUNK_SIZE);
+	/* Five percent of usable RAM, rounded up to the existing CMA chunk. */
+	return min(ALIGN(clamp(usable / 20, ASTON_CHP_CMA_MIN,
+			       ASTON_CHP_CMA_MAX), CONT_PTE_CMA_CHUNK_SIZE),
+		   ASTON_CHP_CMA_MAX);
 }
 
 void __init cont_pte_cma_reserve(void)
