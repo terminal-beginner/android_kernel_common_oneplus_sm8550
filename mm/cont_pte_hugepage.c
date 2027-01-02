@@ -509,6 +509,11 @@ static int huge_page_pool_refill_worker(void *data)
 		while (i < expect) {
 			page = alloc_chp_from_buddy();
 			if (!page) {
+				/* A policy limit is not an allocation failure. */
+				if (aston_low_ram_chp &&
+				    chp_page_state(HPAGE_POOL_BUDDY) >=
+				    READ_ONCE(sysctl_max_chp_buddy_count))
+					break;
 				if (retries++ >= max_retries) {
 					pr_err("refill page timeout\n");
 					break;
@@ -1011,10 +1016,29 @@ static void wake_all_kswapds(unsigned int order, gfp_t gfp_mask,
 }
 
 /* For use only in non-NUMA system mobile scenarios */
+extern bool thp_swap_is_free(void);
+
 static inline void pool_try_to_wakeup_kswapd(struct huge_page_pool *pool, gfp_t gfp_mask)
 {
 	int order;
 	struct alloc_context ac = { };
+	static unsigned long next_swap_check;
+	unsigned long now, next;
+
+	/* No usable CHP swap: vmscan cannot reclaim this pool. Avoid
+	 * repeated wakeups while the ordinary 4K swap is still available.
+	 * Recheck periodically so late swapon is noticed automatically.
+	 */
+	if (aston_low_ram_chp) {
+		now = jiffies;
+		next = READ_ONCE(next_swap_check);
+		if (next && time_before(now, next))
+			return;
+		if (!thp_swap_is_free()) {
+			WRITE_ONCE(next_swap_check, now + HZ / 4);
+			return;
+		}
+	}
 
 	/* Tell kswapd we're from the cont-pte hugepage pool */
 	order = HPAGE_CONT_PTE_ORDER;

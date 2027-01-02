@@ -1086,8 +1086,8 @@ bool thp_swap_is_free(void)
 		struct swap_info_struct *si = swap_info[type];
 
 		if (is_thp_swap(si)) {
-			if ((si->flags & SWP_USED) && !(si->flags & SWP_WRITEOK))
-				goto out;
+			if (!(si->flags & SWP_WRITEOK))
+				continue;
 
 			free = si->pages - si->inuse_pages;
 			tot = si->pages;
@@ -3363,6 +3363,25 @@ SYSCALL_DEFINE2(swapon, const char __user *, specialfile, int, swap_flags)
 	if (unlikely(error))
 		goto bad_swap;
 
+#ifdef CONFIG_CONT_PTE_HUGEPAGE
+	/* CHP swap is a distinct block format, not a normal swap priority. */
+	{
+		bool requested = (swap_flags & SWAP_FLAG_PREFER) &&
+			((swap_flags & SWAP_FLAG_PRIO_MASK) >> SWAP_FLAG_PRIO_SHIFT) ==
+			THP_SWAP_PRIO_MAGIC;
+		bool tagged = S_ISBLK(inode->i_mode) && p->bdev &&
+			p->bdev->bd_disk->android_kabi_reserved1 == THP_SWAP_PRIO_MAGIC;
+
+		if (requested != tagged ||
+		    (requested && (!blk_queue_nonrot(bdev_get_queue(p->bdev)) ||
+				   !p->bdev->bd_disk->fops->rw_page))) {
+			pr_warn("swapon: incompatible CHP swap device or priority\n");
+			error = -EINVAL;
+			goto bad_swap;
+		}
+	}
+#endif
+
 	inode_lock(inode);
 	if (d_unlinked(dentry) || cant_mount(dentry)) {
 		error = -ENOENT;
@@ -3539,12 +3558,6 @@ SYSCALL_DEFINE2(swapon, const char __user *, specialfile, int, swap_flags)
 		(frontswap_map) ? "FS" : "");
 
 #ifdef CONFIG_CONT_PTE_HUGEPAGE
-	/*
-	 * this is used to check whether add a normal swap device where is just
-	 * for base page.
-	 */
-	if (is_thp_swap(p))
-		CHP_BUG_ON(p->bdev->bd_disk->android_kabi_reserved1 != THP_SWAP_PRIO_MAGIC);
 	pr_info("swapon %s_swap\n", is_thp_swap(p) ? "chp" : "normal");
 #endif
 	mutex_unlock(&swapon_mutex);
